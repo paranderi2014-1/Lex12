@@ -1,0 +1,6 @@
+{
+  "name": "LEX IA Paraguay",
+  "description": "Ecosistema legal integral para Paraguay con las 12 facultades: honorarios Ley 1376/88, liquidacion laboral Ley 213/93, jurisprudencia, vigilancia CSJ y arquitectura cloud.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
