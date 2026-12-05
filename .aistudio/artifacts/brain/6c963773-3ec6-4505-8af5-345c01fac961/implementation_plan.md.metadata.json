@@ -1,6 +1,0 @@
-{
-  "summary":  "Plan de implementación para el componente de Vigilancia CSJ con búsqueda asistida por el SDK de Gemini y análisis de estado procesal, junto con el sistema de persistencia local Room para el historial de cálculos de honorarios (Ley 1376/88) y liquidaciones laborales (Ley 213/93) con pestañas y reapertura en calculadora.",
-  "updatedAt":  "2026-11-10T06:08:09.676899790Z",
-  "requestFeedback":  true,
-  "userFacing":  true
-}
