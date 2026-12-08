@@ -1,3 +1,6 @@
 <resources>
-    <string name="app_name">LEX IA Paraguay</string>
+    <string name="app_name">NAVY EXECUTIVE</string>
+    <string name="app_descriptor">Legal Practice Management System — Paraguay</string>
+    <string name="disclaimer_judicial_notification">Aviso legal: Las notificaciones internas de la aplicación no sustituyen la verificación de una notificación judicial válida.</string>
+    <string name="disclaimer_pending_server">Pendiente de conexión: requiere credenciales y proceso programado en servidor externo.</string>
 </resources>

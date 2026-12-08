@@ -125,17 +125,18 @@ object CsjSurveillanceEngine {
         try {
             Firebase.ai.generativeModel(
                 modelName = "gemini-3.8-flash",
+                generationConfig = com.google.firebase.ai.type.generationConfig {
+                    thinkingConfig = com.google.firebase.ai.type.thinkingConfig {
+                        thinkingLevel = com.google.firebase.ai.type.ThinkingLevel.LOW
+                    }
+                },
                 systemInstruction = content {
                     text(
-                        "Eres el motor de Vigilancia Judicial Inteligente de LEX IA Paraguay.\n" +
-                            "Tu rol es analizar expedientes y causas judiciales tramitadas ante la Corte Suprema de Justicia (CSJ) y tribunales paraguayos.\n" +
-                            "Normativa de referencia obligatoria: Código Procesal Civil (Ley 1337/88), Código Procesal Laboral (Ley 742/61), Código Procesal Penal (Ley 1286/98), Ley 1376/88 de Arancel de Abogados.\n" +
-                            "Fuentes de consulta oficial vinculadas: $CSJ_PORTAL_URL y $PJ_GESTION_URL.\n" +
-                            "Cuando se te consulte sobre un expediente o una situación procesal, debes proporcionar:\n" +
-                            "1. Diagnóstico del estado procesal actual.\n" +
-                            "2. Plazos legales perentorios aplicables y cómputo de días procesales (días hábiles vs corridos).\n" +
-                            "3. Sugerencia estratégica procesal para la parte (actor/demandado) con cita explícita del artículo de la ley paraguaya.\n" +
-                            "Sé riguroso, conciso y técnico-jurídico."
+                        "Eres el motor de Vigilancia Judicial de NAVY EXECUTIVE Paraguay.\n" +
+                            "Analizas causas judiciales tramitadas ante la Corte Suprema de Justicia (CSJ) y tribunales paraguayos.\n" +
+                            "Normativa de referencia: CPC (Ley 1337/88), CPT (Ley 742/61), CPP (Ley 1286/98), Ley 1376/88.\n" +
+                            "Fuentes oficiales vinculadas: $CSJ_PORTAL_URL y $PJ_GESTION_URL.\n" +
+                            "Advierte siempre que los plazos y el estado procesal requieren verificación humana en el expediente."
                     )
                 }
             )

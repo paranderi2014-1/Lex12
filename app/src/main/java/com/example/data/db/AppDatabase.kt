@@ -13,12 +13,12 @@ import androidx.room.RoomDatabase
 import kotlinx.coroutines.flow.Flow
 
 /**
- * Entidad unificada para persistencia offline de las 12 facultades legales
+ * Entidad heredada conservada para compatibilidad de migración (registros auxiliares)
  */
 @Entity(tableName = "faculty_records")
 data class FacultyRecordEntity(
     @PrimaryKey(autoGenerate = true) val id: Int = 0,
-    val facultyCode: String,      // "honorarios", "jurisprudencia", "vigilancia", etc.
+    val facultyCode: String,
     val title: String,
     val summary: String,
     val amountGs: Long = 0L,
@@ -52,14 +52,14 @@ interface FacultyDao {
 }
 
 /**
- * Entidad de cálculos previos (honorarios Ley 1376/88 y liquidaciones laborales Ley 213/93)
+ * Historial de cálculos (honorarios Ley 1376/88 y liquidaciones laborales Ley 213/93)
  */
 @Entity(tableName = "saved_calculations")
 data class SavedCalculationEntity(
     @PrimaryKey(autoGenerate = true) val id: Int = 0,
     val title: String,
-    val facultyCode: String = "honorarios", // "honorarios" o "laboral"
-    val calculationType: String = "HONORARIOS_LEY_1376", // "HONORARIOS_LEY_1376" o "LIQUIDACION_LEY_213"
+    val facultyCode: String = "honorarios",
+    val calculationType: String = "HONORARIOS_LEY_1376",
     val clientOrWorkerName: String = "",
     val caseOrDocNumber: String = "",
     val matterOrReason: String = "",
@@ -94,13 +94,46 @@ interface CalculationDao {
 }
 
 @Database(
-    entities = [FacultyRecordEntity::class, SavedCalculationEntity::class],
-    version = 3,
+    entities = [
+        FacultyRecordEntity::class,
+        SavedCalculationEntity::class,
+        OrganizationEntity::class,
+        UserEntity::class,
+        UserSessionEntity::class,
+        AuditLogEntity::class,
+        ClientEntity::class,
+        ClientContactEntity::class,
+        LegalCaseEntity::class,
+        CaseTeamEntity::class,
+        CaseRelationEntity::class,
+        ActuationEntity::class,
+        CaseFolderEntity::class,
+        DocumentEntity::class,
+        DocumentVersionEntity::class,
+        EvidenceEntity::class,
+        AgendaEventEntity::class,
+        DeadlineRecordEntity::class,
+        TaskEntity::class,
+        InternalCommentEntity::class,
+        ClientPortalMessageEntity::class,
+        NotificationEntity::class,
+        FinanceRecordEntity::class,
+        NormativeSourceEntity::class,
+        NormativeDocumentEntity::class,
+        NormativeUnitEntity::class,
+        NormativeRelationEntity::class,
+        JudicialResolutionEntity::class
+    ],
+    version = 4,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun facultyDao(): FacultyDao
     abstract fun calculationDao(): CalculationDao
+    abstract fun authAuditDao(): AuthAuditDao
+    abstract fun practiceDao(): PracticeDao
+    abstract fun operationsDao(): OperationsDao
+    abstract fun legalCorpusDao(): LegalCorpusDao
 
     companion object {
         @Volatile

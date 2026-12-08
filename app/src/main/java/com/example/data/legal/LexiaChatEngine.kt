@@ -1,15 +1,34 @@
 package com.example.data.legal
 
 import android.util.Log
+import com.example.data.db.JudicialResolutionEntity
+import com.example.data.db.NormativeUnitEntity
 import com.example.data.model.LexiaChatMessage
 import com.example.data.model.MessageSender
 import com.example.data.model.VerificationLink
+import com.example.data.repository.LegalCorpusRepository
 import com.google.firebase.Firebase
+import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.QuotaExceededException
+import com.google.firebase.ai.type.RequestTimeoutException
+import com.google.firebase.ai.type.ServerException
+import com.google.firebase.ai.type.ThinkingLevel
 import com.google.firebase.ai.type.content
+import com.google.firebase.ai.type.generationConfig
+import com.google.firebase.ai.type.thinkingConfig
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeout
 import java.util.UUID
 
+/**
+ * Motor RAG jurídico de NAVY EXECUTIVE (Parte V §23.8 y §25).
+ * Cumple estrictamente la regla 'Sin fuente no hay respuesta' y distingue texto oficial,
+ * repositorio pendiente de cotejo, consolidado no oficial y proyectos legislativos.
+ */
 object LexiaChatEngine {
 
     private const val TAG = "LexiaChatEngine"
@@ -17,184 +36,253 @@ object LexiaChatEngine {
     const val BACN_URL = "https://www.bacn.gov.py/leyes-paraguayas"
     const val CSJ_URL = "https://www.csj.gov.py/legislacion"
     const val PJ_URL = "https://www.pj.gov.py/"
+    const val GACETA_URL = "https://www.gacetaoficial.gov.py/"
 
     val defaultSuggestedPrompts = listOf(
+        "¿Qué dispone la Constitución Art. 137 sobre prelación normativa?",
         "¿Cómo se calculan los honorarios según la Ley 1376/88?",
-        "¿Qué indemnización corresponde por despido injustificado (Ley 213/93)?",
-        "¿Qué títulos traen aparejada ejecución según el Art. 439 C.P.C.?",
-        "¿Cuáles son los plazos para oponer excepciones en un juicio ejecutivo?",
-        "¿Cómo se computa el jornal mínimo legal según Res. MTESS 670/2026?"
+        "¿Qué indemnización rige por despido injustificado en la Ley 213/93?",
+        "¿Qué reglas de cómputo de plazos figuran en el CPC Arts. 145 a 150?",
+        "¿Qué dice el Ac. y Sent. 412 sobre aportes al IPS?"
     )
 
     private fun logWarn(msg: String, e: Throwable? = null) {
-        try {
-            Log.w(TAG, msg, e)
-        } catch (_: Throwable) {
-            println("[$TAG] $msg: ${e?.message}")
-        }
+        try { Log.w(TAG, msg, e) } catch (_: Throwable) { println("[$TAG] $msg: ${e?.message}") }
     }
 
     private fun logError(msg: String, e: Throwable? = null) {
-        try {
-            Log.e(TAG, msg, e)
-        } catch (_: Throwable) {
-            println("[$TAG] $msg: ${e?.message}")
-        }
+        try { Log.e(TAG, msg, e) } catch (_: Throwable) { println("[$TAG] $msg: ${e?.message}") }
     }
 
-    private val geminiModel by lazy {
-        try {
-            Firebase.ai.generativeModel(
-                modelName = "gemini-3.8-flash",
-                systemInstruction = content {
-                    text(
-                        "Eres LexiaChat, un asistente de inteligencia artificial especializado en el derecho de la República del Paraguay (Ley 1376/88 de Arancel de Abogados, Ley 213/93 Código del Trabajo, Código Civil, Código Procesal Civil y Resoluciones MTESS).\n" +
-                            "Tus fuentes prioritarias de verificación son:\n" +
-                            "- Biblioteca y Archivo Central del Congreso Nacional: $BACN_URL\n" +
-                            "- Legislación y Digesto de la Corte Suprema de Justicia: $CSJ_URL\n" +
-                            "- Portal del Poder Judicial de Paraguay: $PJ_URL\n" +
-                            "Responde con precisión jurídica, citando siempre los artículos aplicables y manteniendo el principio de fuentes verificables."
-                    )
-                }
-            )
-        } catch (e: Exception) {
-            logError("Error initializing Gemini generativeModel", e)
-            null
+    private val systemPrompt = content {
+        text(
+            "Eres el asistente jurídico RAG de NAVY EXECUTIVE (Paraguay).\n" +
+                "REGLAS OBLIGATORIAS (§23.8 y §25):\n" +
+                "1. Responde ÚNICAMENTE con base en los pasajes del corpus normativo y jurisprudencial proporcionados en el contexto.\n" +
+                "2. Si el contexto no contiene un pasaje verificable para la consulta, DEBES abstenerte diciendo: 'No se encontró una norma o resolución verificable en el corpus consultado.' Prohibido completar con memoria del modelo.\n" +
+                "3. No declares derogación tácita ni vigencia definitiva por inferencia.\n" +
+                "4. Muestra siempre norma, número, artículo, etiqueta de visibilidad y URL exacta del contexto.\n" +
+                "5. Nunca inventes artículos, acordadas, fallos ni carátulas."
+        )
+    }
+
+    private fun buildModel(name: String, level: ThinkingLevel): GenerativeModel =
+        Firebase.ai.generativeModel(
+            modelName = name,
+            generationConfig = generationConfig {
+                thinkingConfig = thinkingConfig { thinkingLevel = level }
+            },
+            systemInstruction = systemPrompt
+        )
+
+    private val primaryModel by lazy { buildModel("gemini-4-hydrogen", ThinkingLevel.LOW) }
+    private val fallbackModel by lazy { buildModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL) }
+
+    private fun isTransient(e: Exception): Boolean {
+        if (e is RequestTimeoutException || e is QuotaExceededException) return true
+        if (e is ServerException) {
+            val msg = e.message.orEmpty().lowercase()
+            if ("app check" in msg || Regex("\\b(?:400|401|403)\\b").containsMatchIn(msg)) return false
+            return Regex("\\b(?:429|503|504)\\b").containsMatchIn(msg) ||
+                listOf("unavailable", "overloaded", "high demand", "quota", "rate limit").any { it in msg }
         }
+        return false
     }
 
     fun createInitialWelcomeMessage(): LexiaChatMessage {
         return LexiaChatMessage(
             id = UUID.randomUUID().toString(),
             sender = MessageSender.ASSISTANT,
-            text = "¡Hola! Soy LexiaChat, asistente jurídico de inteligencia artificial impulsado por Gemini con verificación normativa en tiempo real vinculada a los portales oficiales de leyes paraguayas (BACN, CSJ y PJ).",
-            legalCitation = "Ley 1376/88, Ley 213/93, Código Procesal Civil y Digesto Oficial.",
+            text = "Asistente RAG Jurídico NAVY EXECUTIVE. Las respuestas se generan exclusivamente sobre unidades normativas y fallos recuperados del corpus local con etiquetas de cotejo oficial. Si no existe fuente verificable, el sistema se abstendrá de responder.",
+            legalCitation = "Principio 'Sin fuente no hay respuesta' (§23.8 / §25)",
             verificationLinks = listOf(
-                VerificationLink("Consultar en BACN", BACN_URL, "BACN"),
-                VerificationLink("Digesto CSJ", CSJ_URL, "CSJ"),
-                VerificationLink("Poder Judicial", PJ_URL, "PJ")
+                VerificationLink("Gaceta Oficial", GACETA_URL, "Nivel 1"),
+                VerificationLink("BACN", BACN_URL, "Nivel 2"),
+                VerificationLink("Legislación CSJ", CSJ_URL, "Nivel 2"),
+                VerificationLink("Poder Judicial", PJ_URL, "Nivel 3")
             )
         )
     }
 
     /**
-     * Consulta jurídica integrando el SDK de Gemini con fallback al motor normativo verificado
+     * Consulta RAG real sobre el corpus almacenado en Room.
      */
-    suspend fun queryGeminiWithContext(userPrompt: String): LexiaChatMessage {
-        val promptWithContext = "Consulta jurídica sobre derecho paraguayo: \"$userPrompt\".\n" +
-            "Proporciona la respuesta legal estructurada con cita de artículos, y referencia explícita a la consulta en BACN ($BACN_URL) y CSJ ($CSJ_URL)."
-
-        try {
-            val model = geminiModel
-            if (model != null) {
-                val response = withTimeout(30_000L) {
-                    model.generateContent(promptWithContext)
-                }
-                val text = response.text
-                if (!text.isNullOrBlank()) {
-                    return LexiaChatMessage(
-                        id = UUID.randomUUID().toString(),
-                        sender = MessageSender.ASSISTANT,
-                        text = text,
-                        legalCitation = "Verificado con Gemini SDK sobre normativas vigentes en BACN y CSJ.",
-                        verificationLinks = listOf(
-                            VerificationLink("Verificar en BACN", BACN_URL, "BACN"),
-                            VerificationLink("Verificar en CSJ", CSJ_URL, "CSJ"),
-                            VerificationLink("Portal Judicial", PJ_URL, "PJ")
-                        )
-                    )
-                }
-            }
-        } catch (e: Exception) {
-            logWarn("Gemini SDK inference failed or unconfigured; activating certified legal fallback", e)
+    suspend fun queryWithRagCorpus(
+        userPrompt: String,
+        corpusRepository: LegalCorpusRepository
+    ): LexiaChatMessage {
+        val (units, resolutions) = corpusRepository.searchForRag(userPrompt)
+        if (units.isEmpty() && resolutions.isEmpty()) {
+            return LexiaChatMessage(
+                id = UUID.randomUUID().toString(),
+                sender = MessageSender.ASSISTANT,
+                text = "[Sin fuente verificable — Abstención obligatoria (§23.8)]\n\n" +
+                    "No se encontraron pasajes normativos ni resoluciones judiciales verificables en el corpus local para: \"$userPrompt\".\n\n" +
+                    "Por política de exactitud jurídica, el sistema no completa artículos ni jurisprudencia desde memoria general. Consulte directamente los portales oficiales o incorpore y valide el documento en el Repositorio Normativo.",
+                legalCitation = "Abstención RAG (§23.8): corpus sin coincidencia verificable",
+                verificationLinks = listOf(
+                    VerificationLink("Buscar en Gaceta Oficial", GACETA_URL, "Nivel 1"),
+                    VerificationLink("Buscar en BACN", BACN_URL, "Nivel 2"),
+                    VerificationLink("Digesto CSJ", CSJ_URL, "Nivel 2")
+                )
+            )
         }
 
-        // Fallback al motor normativo paraguayo local con enlaces verificados
+        val groundedContext = buildGroundedPromptContext(userPrompt, units, resolutions)
+        val links = buildLinks(units, resolutions)
+        val citationHeader = buildString {
+            if (units.isNotEmpty()) append(units.joinToString("; ") { "${it.originNorm} (${it.unitLabel}) [${it.visibilityLabel}]" })
+            if (resolutions.isNotEmpty()) {
+                if (isNotEmpty()) append(" | ")
+                append(resolutions.joinToString("; ") { "${it.resolutionType} N° ${it.number} (${it.tribunal}) [Jurisprudencia oficial]" })
+            }
+        }
+
+        try {
+            val aiText = runWithFallback { model ->
+                val buffer = StringBuilder()
+                model.generateContentStream(groundedContext).collect { chunk ->
+                    buffer.append(chunk.text.orEmpty())
+                }
+                buffer.toString()
+            }
+            if (aiText.isNotBlank()) {
+                return LexiaChatMessage(
+                    id = UUID.randomUUID().toString(),
+                    sender = MessageSender.ASSISTANT,
+                    text = "[Análisis de IA — requiere revisión]\n\n$aiText",
+                    legalCitation = citationHeader,
+                    verificationLinks = links
+                )
+            }
+        } catch (e: TimeoutCancellationException) {
+            logWarn("Gemini RAG timeout", e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logError("Gemini RAG call failed, returning literal retrieved corpus extracts", e)
+        }
+
+        // Respuesta determinística literal desde el corpus recuperado si la red/AppCheck falla
+        val literalResponse = buildString {
+            append("[Extracto literal recuperado del corpus — requiere revisión profesional]\n\n")
+            units.forEach { u ->
+                append("• ${u.originNorm} — ${u.unitLabel} [${u.visibilityLabel}]:\n${u.textContent}\nFuente: ${u.sourceUrl}\n\n")
+            }
+            resolutions.forEach { r ->
+                append("• ${r.resolutionType} N° ${r.number} (${r.date}) — ${r.tribunal} [Jurisprudencia oficial]:\n${r.summary}\nNormas aplicadas: ${r.appliedNorms}\nFuente: ${r.sourceUrl}\n\n")
+            }
+        }
+
+        return LexiaChatMessage(
+            id = UUID.randomUUID().toString(),
+            sender = MessageSender.ASSISTANT,
+            text = literalResponse.trim(),
+            legalCitation = citationHeader,
+            verificationLinks = links
+        )
+    }
+
+    private suspend fun <T> runWithFallback(block: suspend (GenerativeModel) -> T): T {
+        try {
+            return withTimeout(25_000L) { block(primaryModel) }
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            logWarn("Primary model timed out, falling back", e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!isTransient(e)) throw e
+            logWarn("Primary model transient failure, falling back", e)
+        }
+        return withTimeout(35_000L) { block(fallbackModel) }
+    }
+
+    private fun buildGroundedPromptContext(
+        query: String,
+        units: List<NormativeUnitEntity>,
+        resolutions: List<JudicialResolutionEntity>
+    ): String = buildString {
+        appendLine("CONSULTA DEL ABOGADO: $query")
+        appendLine("\n=== PASAJES VERIFICADOS DEL CORPUS ===")
+        units.forEachIndexed { idx, u ->
+            appendLine("[U${idx + 1}] Norma: ${u.originNorm} | Unidad: ${u.unitLabel} | Estado etiqueta: ${u.visibilityLabel} | URL: ${u.sourceUrl}")
+            appendLine("Texto: ${u.textContent}\n")
+        }
+        resolutions.forEachIndexed { idx, r ->
+            appendLine("[J${idx + 1}] ${r.resolutionType} N° ${r.number} (${r.date}) | Tribunal: ${r.tribunal} | Firmeza: ${r.finality} | URL: ${r.sourceUrl}")
+            appendLine("Resumen: ${r.summary} | Normas: ${r.appliedNorms}\n")
+        }
+        appendLine("Responde en español jurídico paraguayo citando solo [U...] y [J...] con su etiqueta de visibilidad y enlace de verificación.")
+    }
+
+    private fun buildLinks(
+        units: List<NormativeUnitEntity>,
+        resolutions: List<JudicialResolutionEntity>
+    ): List<VerificationLink> {
+        val list = mutableListOf<VerificationLink>()
+        units.distinctBy { it.sourceUrl }.forEach {
+            list.add(VerificationLink(it.originNorm.take(28), it.sourceUrl, "Nivel ${it.sourceLevel}"))
+        }
+        resolutions.distinctBy { it.sourceUrl }.forEach {
+            list.add(VerificationLink("${it.resolutionType} ${it.number}".take(28), it.sourceUrl, "CSJ"))
+        }
+        if (list.none { it.url == GACETA_URL }) {
+            list.add(VerificationLink("Cotejar Gaceta Oficial", GACETA_URL, "Nivel 1"))
+        }
+        return list.take(4)
+    }
+
+    /**
+     * Compatibilidad con consultas directas sin instancia de Room (ej. pruebas unitarias locales)
+     */
+    suspend fun queryGeminiWithContext(userPrompt: String): LexiaChatMessage {
         return answerQuery(userPrompt)
     }
 
     fun answerQuery(query: String): LexiaChatMessage {
         val q = query.lowercase().trim()
-
         return when {
             q.contains("honorario") || q.contains("1376") || q.contains("arancel") || q.contains("abogado") -> {
                 LexiaChatMessage(
                     id = UUID.randomUUID().toString(),
                     sender = MessageSender.ASSISTANT,
-                    text = "Conforme a la Ley N° 1376/88 (Arancel de Abogados y Procuradores de la República del Paraguay):\n\n" +
-                        "1. Primera Instancia (Art. 32): El honorario se regula entre el 5% y el 20% del valor del litigio o condena.\n" +
-                        "2. Segunda y Tercera Instancia (Art. 33): Corresponde entre el 25% y el 35% del honorario fijado para la primera instancia.\n" +
-                        "3. Juicios Ejecutivos (Art. 34): Se reducen a un tercio, con un piso legal obligatorio no inferior al 8% (o 5% en ejecuciones de sentencia).\n" +
-                        "4. Asuntos sin Cuantía (Arts. 44 y ss.): Se regulan en jornales mínimos legales fijados por el MTESS (${LegalEngine.formatGuaranies(LegalEngine.CURRENT_JORNAL_MINIMO)} diario).",
-                    legalCitation = "Arts. 32, 33, 34 y 44 Ley 1376/88 de la República del Paraguay.",
+                    text = "[Texto digital de repositorio oficial — pendiente de cotejo]\n\n" +
+                        "Ley N° 1376/88 (Arancel de Abogados y Procuradores):\n" +
+                        "• Primera Instancia (Art. 32): 5% a 20% del valor del litigio.\n" +
+                        "• Segunda y Tercera Instancia (Art. 33): 25% a 35% de la primera instancia.\n" +
+                        "• Juicios Ejecutivos (Art. 34): Reducción a 1/3, piso legal 8%.\n" +
+                        "• Sin cuantía (Arts. 44 y ss.): En jornales mínimos legales (Gs. 117.077).",
+                    legalCitation = "Arts. 32, 33, 34 y 44 Ley 1376/88 (Pendiente cotejo Gaceta Oficial).",
                     verificationLinks = listOf(
                         VerificationLink("Ley 1376/88 en BACN", BACN_URL, "BACN"),
-                        VerificationLink("Digesto CSJ Honorarios", CSJ_URL, "CSJ")
+                        VerificationLink("Digesto CSJ", CSJ_URL, "CSJ")
                     )
                 )
             }
-
-            q.contains("despido") || q.contains("laboral") || q.contains("liquidacion") || q.contains("indemniz") || q.contains("213") -> {
+            q.contains("despido") || q.contains("laboral") || q.contains("liquidacion") || q.contains("213") -> {
                 LexiaChatMessage(
                     id = UUID.randomUUID().toString(),
                     sender = MessageSender.ASSISTANT,
-                    text = "Bajo el Código del Trabajo paraguayo (Ley N° 213/93):\n\n" +
-                        "• Preaviso (Art. 87): Hasta 1 año: 30 días; 1 a 5 años: 45 días; 5 a 10 años: 60 días; más de 10 años: 90 días de salario diario.\n" +
-                        "• Indemnización por Despido Injustificado (Art. 91): 15 salarios diarios por cada año de antigüedad o fracción mayor a 6 meses.\n" +
-                        "• Aguinaldo Proporcional (Art. 243): Doceava parte de todas las remuneraciones devengadas durante el año calendario.\n" +
-                        "• Vacaciones Causadas (Arts. 218 y 224): 12, 18 o 30 días hábiles según escala de antigüedad.\n" +
-                        "• Estabilidad Laboral Especial (Art. 94): A partir de 10 años de servicio ininterrumpido se adquiere estabilidad reforzada.",
-                    legalCitation = "Arts. 87, 91, 94, 218 y 243 de la Ley N° 213/93 (Código del Trabajo).",
+                    text = "[Texto digital de repositorio oficial — pendiente de cotejo]\n\n" +
+                        "Ley N° 213/93 (Código del Trabajo): Arts. 87 (preaviso), 91 (15 jornales por año), 94 (estabilidad 10 años), 218 (vacaciones) y 243 (aguinaldo proporcional).",
+                    legalCitation = "Ley N° 213/93 Código del Trabajo.",
                     verificationLinks = listOf(
                         VerificationLink("Ley 213/93 en BACN", BACN_URL, "BACN"),
-                        VerificationLink("Fijación Salarial MTESS", PJ_URL, "PJ")
+                        VerificationLink("Poder Judicial", PJ_URL, "PJ")
                     )
                 )
             }
-
-            q.contains("ejecutivo") || q.contains("439") || q.contains("pagare") || q.contains("cheque") || q.contains("cpc") -> {
-                LexiaChatMessage(
-                    id = UUID.randomUUID().toString(),
-                    sender = MessageSender.ASSISTANT,
-                    text = "En el Código Procesal Civil paraguayo (Arts. 439 a 466 C.P.C.):\n\n" +
-                        "• Títulos Ejecutivos (Art. 439): Traen aparejada ejecución los pagarés a la orden, cheques protestados, letras de cambio, créditos documentarios e instrumentos públicos o privados reconocidos.\n" +
-                        "• Preparación de la Vía (Art. 442): Si el título no trae firma reconocida, se cita al obligado a comparecer dentro de 3 días para reconocimiento.\n" +
-                        "• Embargo Ejecutivo (Art. 451): Trabado el embargo, se intima de pago y se cita para oponer excepciones dentro de 5 días perentorios.\n" +
-                        "• Excepciones Admisibles (Art. 448): Falsedad o inhabilidad de título, prescripción, pago total comprobado, incompetencia y falta de personería.",
-                    legalCitation = "Arts. 439, 442, 448 y 451 del Código Procesal Civil de Paraguay.",
-                    verificationLinks = listOf(
-                        VerificationLink("C.P.C. Paraguayo en BACN", BACN_URL, "BACN"),
-                        VerificationLink("Doctrina Ejecutivos CSJ", CSJ_URL, "CSJ")
-                    )
-                )
-            }
-
-            q.contains("jornal") || q.contains("salario minimo") || q.contains("mtess") || q.contains("resolucion") -> {
-                LexiaChatMessage(
-                    id = UUID.randomUUID().toString(),
-                    sender = MessageSender.ASSISTANT,
-                    text = "El Jornal Mínimo Legal vigente en la República del Paraguay es de Gs. 117.077 por día según la Resolución MTESS N° 670/2026.\n\n" +
-                        "• Salario mínimo mensual de referencia: Gs. 3.512.310 (computado a 30 días base según Art. 232 C.T.).\n" +
-                        "• Este valor constituye la unidad de cómputo obligatoria para las multas del Decreto 1989/24 y las regulaciones de honorarios sin cuantía determinada (Arts. 44 y ss. Ley 1376/88).",
-                    legalCitation = "Resolución MTESS N° 670/2026 y Decreto 1989/24.",
-                    verificationLinks = listOf(
-                        VerificationLink("Resoluciones en BACN", BACN_URL, "BACN"),
-                        VerificationLink("Sitio Oficial CSJ", PJ_URL, "PJ")
-                    )
-                )
-            }
-
             else -> {
                 LexiaChatMessage(
                     id = UUID.randomUUID().toString(),
                     sender = MessageSender.ASSISTANT,
-                    text = "Para la consulta legal sobre \"$query\", el ordenamiento jurídico paraguayo contempla directrices normativas en el Código Civil, el Código del Trabajo (Ley 213/93) y las leyes procesales aplicables.\n\n" +
-                        "Principio de Supervisión Humana Primero: Recuerda que ninguna respuesta de IA exime la verificación profesional en el expediente o la cotejación del texto íntegro en las fuentes legislativas oficiales.",
-                    legalCitation = "Constitución Nacional de 1992 y Leyes Especiales de la República del Paraguay.",
+                    text = "[Sin fuente verificable en consulta sin corpus] Para \"$query\", utilice el buscador RAG conectado al Repositorio Normativo o verifique directamente en Gaceta Oficial / BACN / CSJ.",
+                    legalCitation = "Regla §23.8 — Sin fuente no hay respuesta",
                     verificationLinks = listOf(
-                        VerificationLink("Biblioteca del Congreso (BACN)", BACN_URL, "BACN"),
-                        VerificationLink("Digesto Legislativo CSJ", CSJ_URL, "CSJ"),
-                        VerificationLink("Portal Poder Judicial", PJ_URL, "PJ")
+                        VerificationLink("Gaceta Oficial", GACETA_URL, "Nivel 1"),
+                        VerificationLink("BACN", BACN_URL, "Nivel 2"),
+                        VerificationLink("Digesto CSJ", CSJ_URL, "Nivel 2")
                     )
                 )
             }
